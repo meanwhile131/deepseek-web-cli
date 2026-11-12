@@ -532,6 +532,72 @@ fn one_shot_turn_streams_the_reply_and_authenticates() {
 }
 
 #[test]
+fn requests_carry_the_web_apps_browser_headers() {
+    let mock = mock_api(|_req, _n| sse_reply("ok"));
+    let sb = Sandbox::new("headers");
+    let out = run(&sb, &[], &[("DS_API_BASE", &mock.base)], "hi\nexit\n");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let completions = mock.requests_to("/api/v0/chat/completion");
+    assert_eq!(completions.len(), 1, "one completion");
+    let req = &completions[0];
+    // A bare Authorization + User-Agent request is what gets flagged; every
+    // one of these has to be there for the call to look like the web app's.
+    for name in [
+        "user-agent",
+        "accept",
+        "accept-language",
+        "accept-encoding",
+        "origin",
+        "referer",
+        "sec-ch-ua",
+        "sec-ch-ua-platform",
+        "sec-fetch-site",
+        "sec-fetch-mode",
+        "sec-fetch-dest",
+        "x-client-version",
+        "x-client-locale",
+        "x-client-timezone-offset",
+        "x-device-id",
+    ] {
+        assert!(req.header(name).is_some(), "missing header: {name}");
+    }
+    // Origin/Referer must point at the server actually being called, not a
+    // hard-coded origin.
+    assert_eq!(req.header("origin"), Some(mock.base.as_str()));
+    assert_eq!(
+        req.header("referer"),
+        Some(format!("{}/a/chat/s/sess-e2e", mock.base).as_str())
+    );
+    // Exactly one Referer: two values on the wire is itself a bug.
+    let referers = req.headers.iter().filter(|(k, _)| k == "referer").count();
+    assert_eq!(referers, 1, "duplicate Referer: {:?}", req.headers);
+    let ua = req.header("user-agent").unwrap();
+    assert!(ua.contains("Chrome/"), "{ua}");
+    assert!(!ua.to_ascii_lowercase().contains("reqwest"), "{ua}");
+
+    // The same dressing is on *every* call the browser would make, not just
+    // completions: session creation, the PoW challenge, history, ...
+    for path in [
+        "/api/v0/chat_session/create",
+        "/api/v0/chat/create_pow_challenge",
+    ] {
+        let calls = mock.requests_to(path);
+        assert!(!calls.is_empty(), "no request to {path}");
+        for r in calls {
+            assert_eq!(
+                r.header("origin"),
+                Some(mock.base.as_str()),
+                "{path} origin"
+            );
+            assert!(r.header("referer").is_some(), "{path} referer");
+            assert!(r.header("sec-ch-ua").is_some(), "{path} sec-ch-ua");
+            assert!(r.header("x-client-version").is_some(), "{path} version");
+        }
+    }
+}
+
+#[test]
 fn shell_command_runs_and_its_output_is_sent_back_to_the_model() {
     let mock = mock_api(|req, n| {
         if n == 0 {

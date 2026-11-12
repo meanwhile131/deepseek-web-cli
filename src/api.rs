@@ -1275,6 +1275,10 @@ fn apply_browser_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilde
                 fresh.insert(k, v);
             }
         }
+        // The caller sets the per-request `Referer` (conversation URL vs site
+        // root) with `header()`, which *appends*; keeping the default here too
+        // would put two `Referer` values on the wire.
+        fresh.remove(header::REFERER);
         fresh
     })
 }
