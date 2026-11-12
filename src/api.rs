@@ -382,6 +382,37 @@ impl RetryPolicy {
     }
 }
 
+/// A cheap non-cryptographic random fraction in `[0, 1)`.
+///
+/// Pacing and retry jitter only need to break up lockstep timing, not to be
+/// unguessable, so the clock is enough here.
+fn random_fraction() -> f64 {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    // xorshift to spread the low bits of the nanosecond clock.
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    (x % 1_000_000) as f64 / 1_000_000.0
+}
+
+/// The gap to leave before a request: `gap` widened by a random jitter.
+///
+/// A fixed, identical spacing between every request is a timing signature of
+/// its own - a person typing does not produce a metronome. The jitter spreads
+/// each gap over `[gap * 0.6, gap * 1.6)` while keeping the mean at the
+/// configured value, so the politeness floor still holds.
+fn jittered_gap(gap: Duration) -> Duration {
+    if gap.is_zero() {
+        return gap;
+    }
+    let ms = gap.as_millis() as f64;
+    Duration::from_millis((ms * (0.6 + random_fraction())).round() as u64)
+}
+
 /// Client-side pacing: sleep until this request's slot opens, and reserve
 /// the following slot. Concurrent callers therefore queue up instead of
 /// bursting. No-op when `gap` is zero.
@@ -389,6 +420,7 @@ async fn pace(slot: &Slot, gap: Duration) {
     if gap.is_zero() {
         return;
     }
+    let step = jittered_gap(gap);
     let wait = {
         let mut s = slot.lock().unwrap();
         let now = Instant::now();
@@ -396,11 +428,35 @@ async fn pace(slot: &Slot, gap: Duration) {
             Some(at) => at.saturating_duration_since(now),
             None => Duration::ZERO,
         };
-        *s = Some(now + wait + gap);
+        *s = Some(now + wait + step);
         wait
     };
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
+    }
+}
+
+/// One API call: where it goes, what to call it in messages, and which
+/// conversation (if any) its `Referer` should name.
+///
+/// Bundled into a struct so the retry helpers keep a readable argument list
+/// and a new piece of per-call context does not have to be threaded through
+/// every caller by hand.
+struct Call<'a> {
+    url: &'a str,
+    label: &'a str,
+    /// Conversation the request is issued from; `None` means no open one, so
+    /// the `Referer` is the site root.
+    session: Option<&'a str>,
+}
+
+impl<'a> Call<'a> {
+    fn new(url: &'a str, label: &'a str, session: Option<&'a str>) -> Self {
+        Self {
+            url,
+            label,
+            session,
+        }
     }
 }
 
@@ -411,15 +467,22 @@ async fn post_json(
     policy: &RetryPolicy,
     slot: &Slot,
     cancel: &mut Option<watch::Receiver<u64>>,
-    url: &str,
+    call: &Call<'_>,
     body: &Value,
-    label: &str,
 ) -> Result<Value> {
+    let Call {
+        url,
+        label,
+        session,
+    } = *call;
     let mut attempt = 0u32;
     loop {
         pace(slot, policy.min_gap).await;
-        let resp = http
-            .post(url)
+        let mut req = http.post(url);
+        if let Some(r) = request_referer(session) {
+            req = req.header(header::REFERER, r);
+        }
+        let resp = req
             .json(body)
             .send()
             .await
@@ -513,16 +576,22 @@ async fn get_json(
     policy: &RetryPolicy,
     slot: &Slot,
     cancel: &mut Option<watch::Receiver<u64>>,
-    url: &str,
     query: &[(&str, String)],
-    label: &str,
+    call: &Call<'_>,
 ) -> Result<Value> {
+    let Call {
+        url,
+        label,
+        session,
+    } = *call;
     let mut attempt = 0u32;
     loop {
         pace(slot, policy.min_gap).await;
-        let resp = http
-            .get(url)
-            .query(query)
+        let mut req = http.get(url).query(query);
+        if let Some(r) = request_referer(session) {
+            req = req.header(header::REFERER, r);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("{label}: request failed"))?;
@@ -614,15 +683,16 @@ async fn fetch_challenge(
     slot: &Slot,
     cancel: &mut Option<watch::Receiver<u64>>,
     target_path: &str,
+    referer_session: Option<&str>,
 ) -> Result<ChatChallenge> {
+    let url = challenge_url();
     let raw = post_json(
         http,
         policy,
         slot,
         cancel,
-        &challenge_url(),
+        &Call::new(&url, "create_pow_challenge", referer_session),
         &json!({ "target_path": target_path }),
-        "create_pow_challenge",
     )
     .await?;
     let c: ChatChallenge = serde_json::from_value(raw["data"]["biz_data"].clone())?;
@@ -667,12 +737,13 @@ async fn open_stream(
         // Browsers send the *conversation* URL as Referer on every fetch issued
         // from an open chat; the site root is only right before one exists.
         let session = body.get("chat_session_id").and_then(|v| v.as_str());
-        if let Ok(r) = HeaderValue::from_str(&referer_for(session)) {
+        if let Some(r) = request_referer(session) {
             req = req.header(header::REFERER, r);
         }
         if pow {
             let challenge =
-                fetch_challenge(http, policy, slot, cancel, COMPLETION_TARGET_PATH).await?;
+                fetch_challenge(http, policy, slot, cancel, COMPLETION_TARGET_PATH, session)
+                    .await?;
             let answer = challenge
                 .solve()
                 .ok_or_else(|| anyhow::anyhow!("PoW solving failed"))?;
@@ -988,10 +1059,20 @@ fn device_id() -> String {
 /// `https://chat.deepseek.com/a/chat/s/<session-id>`; the root URL is only
 /// used before a session exists.
 fn referer_for(session_id: Option<&str>) -> String {
+    let base = api_base();
     match session_id.filter(|s| !s.is_empty()) {
-        Some(id) => format!("https://chat.deepseek.com/a/chat/s/{id}"),
-        None => "https://chat.deepseek.com/".to_string(),
+        Some(id) => format!("{base}/a/chat/s/{id}"),
+        None => format!("{base}/"),
     }
+}
+
+/// The `Referer` header value for a request issued from an open conversation.
+///
+/// The browser's fetch() carries the conversation URL once one exists; the
+/// site root before that. Returning `None` when the header cannot be built
+/// leaves the client default in place rather than dropping the header.
+fn request_referer(session_id: Option<&str>) -> Option<HeaderValue> {
+    HeaderValue::from_str(&referer_for(session_id)).ok()
 }
 
 /// Headers the DeepSeek web app attaches to every API call.
@@ -1024,9 +1105,12 @@ fn browser_headers() -> header::HeaderMap {
         header::ACCEPT_ENCODING,
         header::HeaderValue::from_static("gzip, deflate, br, zstd"),
     );
+    // `Origin` names the site the fetch() was issued from, so it follows the
+    // same origin the API calls go to. Left hard-coded it would contradict a
+    // `DS_API_BASE` override (and a mock server would see a foreign Origin).
     h.insert(
         header::ORIGIN,
-        header::HeaderValue::from_static("https://chat.deepseek.com"),
+        HeaderValue::from_str(&api_base()).expect("ASCII origin"),
     );
     h.insert(
         header::REFERER,
@@ -1330,14 +1414,14 @@ impl DeepSeekClient {
     /// error on the first prompt.
     pub async fn check_auth(&self) -> Result<String> {
         let mut cancel = self.cancel.clone();
+        let url = user_url();
         let biz = get_json(
             &self.http,
             &self.policy,
             &self.slot,
             &mut cancel,
-            &user_url(),
             &[],
-            "users/current",
+            &Call::new(&url, "users/current", None),
         )
         .await?;
         if biz.is_null() {
@@ -1416,14 +1500,14 @@ impl DeepSeekClient {
             query.push(("lte_cursor.updated_at", format!("{updated_at}")));
             query.push(("lte_cursor.id", id.to_string()));
         }
+        let url = session_page_url();
         let biz = get_json(
             &self.http,
             &self.policy,
             &self.slot,
             &mut cancel,
-            &session_page_url(),
             &query,
-            "chat_session/fetch_page",
+            &Call::new(&url, "chat_session/fetch_page", None),
         )
         .await?;
         if biz.is_null() {
@@ -1449,14 +1533,14 @@ impl DeepSeekClient {
     /// message, which is the parent the next prompt should reply to.
     pub async fn latest_message_id(&self, chat_session_id: &str) -> Result<Option<Value>> {
         let mut cancel = self.cancel.clone();
+        let url = history_url();
         let biz = get_json(
             &self.http,
             &self.policy,
             &self.slot,
             &mut cancel,
-            &history_url(),
             &[("chat_session_id", chat_session_id.to_string())],
-            "chat/history_messages",
+            &Call::new(&url, "chat/history_messages", Some(chat_session_id)),
         )
         .await?;
         // Prefer the session's declared tip, falling back to the last message.
@@ -1480,14 +1564,14 @@ impl DeepSeekClient {
     /// Rename a conversation on the server.
     pub async fn rename_session(&self, chat_session_id: &str, title: &str) -> Result<()> {
         let mut cancel = self.cancel.clone();
+        let url = session_title_url();
         post_json(
             &self.http,
             &self.policy,
             &self.slot,
             &mut cancel,
-            &session_title_url(),
+            &Call::new(&url, "chat_session/update_title", Some(chat_session_id)),
             &json!({ "chat_session_id": chat_session_id, "title": title }),
-            "chat_session/update_title",
         )
         .await?;
         Ok(())
@@ -1496,14 +1580,14 @@ impl DeepSeekClient {
     /// Delete a conversation on the server.
     pub async fn delete_session(&self, chat_session_id: &str) -> Result<()> {
         let mut cancel = self.cancel.clone();
+        let url = session_delete_url();
         post_json(
             &self.http,
             &self.policy,
             &self.slot,
             &mut cancel,
-            &session_delete_url(),
+            &Call::new(&url, "chat_session/delete", Some(chat_session_id)),
             &json!({ "chat_session_id": chat_session_id }),
-            "chat_session/delete",
         )
         .await?;
         Ok(())
@@ -1512,14 +1596,14 @@ impl DeepSeekClient {
     async fn ensure_session(&mut self) -> Result<&str> {
         if self.chat_session_id.is_none() {
             let mut cancel = self.cancel.clone();
+            let url = session_url();
             let resp = post_json(
                 &self.http,
                 &self.policy,
                 &self.slot,
                 &mut cancel,
-                &session_url(),
+                &Call::new(&url, "chat_session/create", None),
                 &json!({}),
-                "chat_session/create",
             )
             .await?;
             let biz = &resp["data"]["biz_data"];
@@ -2109,13 +2193,46 @@ mod tests {
         assert!(h.contains_key("sec-ch-ua-mobile"));
         assert!(h.contains_key("priority"));
         assert_eq!(h["accept-encoding"], "gzip, deflate, br, zstd");
-        assert_eq!(h["origin"], "https://chat.deepseek.com");
+        assert!(h["origin"].to_str().unwrap().starts_with(&api_base()));
         assert_eq!(h["x-client-platform"], "web");
         assert_eq!(h["sec-fetch-site"], "same-origin");
         // The UA the client sends must name the same platform as the hint.
         let ua = user_agent();
         let hint = h["sec-ch-ua-platform"].to_str().unwrap();
         assert_eq!(hint, hint_platform_from_ua(&ua));
+    }
+
+    #[test]
+    fn pacing_gap_is_jittered_around_the_configured_value() {
+        let gap = Duration::from_millis(1500);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let g = jittered_gap(gap);
+            assert!(g >= Duration::from_millis(900), "{g:?} below floor");
+            assert!(g < Duration::from_millis(2400), "{g:?} above ceiling");
+            seen.insert(g.as_millis());
+        }
+        assert!(seen.len() > 1, "pacing must not be a fixed metronome");
+        assert_eq!(jittered_gap(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn referer_follows_the_open_conversation() {
+        let base = api_base();
+        assert_eq!(referer_for(Some("abc")), format!("{base}/a/chat/s/abc"));
+        assert_eq!(referer_for(None), format!("{base}/"));
+        assert_eq!(referer_for(Some("")), format!("{base}/"));
+        assert!(request_referer(Some("abc")).is_some());
+    }
+
+    #[test]
+    fn origin_matches_the_configured_api_base() {
+        // Origin and Referer must agree with where the request actually goes;
+        // a foreign Origin is a header-level contradiction.
+        let h = browser_headers();
+        let origin = h["origin"].to_str().unwrap();
+        assert!(origin.starts_with(&api_base()), "{origin}");
+        assert!(referer_for(None).starts_with(origin));
     }
 
     #[test]

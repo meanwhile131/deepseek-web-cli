@@ -278,8 +278,13 @@ contradicts anything else:
 - Connections negotiate HTTP/2 over ALPN and fall back to HTTP/1.1, with keep-alive pooling, like a browser tab. `DS_FORCE_HTTP1=1` forces HTTP/1.1.
 
 Requests are also paced (`DS_MIN_GAP_MS`) and retries jittered, so the traffic
-shape - not just the headers - looks like a person typing, not a scraper. Set
-`DS_BROWSER_HEADERS=0` to send the credentials alone if a deployment objects.
+shape - not just the headers - looks like a person typing, not a scraper. The
+gap between requests is itself jittered (spread over roughly 0.6x-1.6x of the
+configured value, mean unchanged), because a perfectly even spacing is a timing
+signature in its own right. `Origin` and `Referer` follow the origin the
+requests actually go to, so overriding `DS_API_BASE` cannot leave a browser
+header pointing at a different site. Set `DS_BROWSER_HEADERS=0` to send the
+credentials alone if a deployment objects.
 
 ## Shell commands
 
