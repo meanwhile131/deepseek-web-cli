@@ -478,7 +478,7 @@ async fn post_json(
     let mut attempt = 0u32;
     loop {
         pace(slot, policy.min_gap).await;
-        let mut req = http.post(url);
+        let mut req = apply_browser_headers(http.post(url));
         if let Some(r) = request_referer(session) {
             req = req.header(header::REFERER, r);
         }
@@ -587,7 +587,7 @@ async fn get_json(
     let mut attempt = 0u32;
     loop {
         pace(slot, policy.min_gap).await;
-        let mut req = http.get(url).query(query);
+        let mut req = apply_browser_headers(http.get(url).query(query));
         if let Some(r) = request_referer(session) {
             req = req.header(header::REFERER, r);
         }
@@ -733,7 +733,7 @@ async fn open_stream(
     loop {
         pace(slot, policy.min_gap).await;
 
-        let mut req = http.post(url.as_str());
+        let mut req = apply_browser_headers(http.post(url.as_str()));
         // Browsers send the *conversation* URL as Referer on every fetch issued
         // from an open chat; the site root is only right before one exists.
         let session = body.get("chat_session_id").and_then(|v| v.as_str());
@@ -982,13 +982,43 @@ fn profile_for(override_ua: Option<String>) -> BrowserProfile {
         .unwrap_or_else(chrome_major);
     BrowserProfile {
         user_agent: ua,
-        // Ordered exactly as Chromium emits it: GREASE brand first, then
-        // Chromium, then the product brand.
-        sec_ch_ua: Some(format!(
-            "\"Not)A;Brand\";v=\"8\", \"Chromium\";v=\"{major}\", \"Google Chrome\";v=\"{major}\""
-        )),
+        sec_ch_ua: Some(sec_ch_ua_value(&major)),
         platform,
     }
+}
+
+/// A `Sec-CH-UA` value shaped the way Chromium builds it.
+///
+/// Chromium sends three brands: a GREASE entry whose name, version and
+/// position are randomised per request, plus `Chromium` and `Google Chrome` at
+/// the version actually in use. Emitting one fixed string forever is a
+/// (weak) fingerprint, so this mirrors the shuffle: the GREASE token is drawn
+/// from the same pool Chromium uses and the order is permuted.
+fn sec_ch_ua_value(major: &str) -> String {
+    // The GREASE brand pool Chromium cycles through.
+    const GREASE: &[&str] = &[
+        "Not)A;Brand",
+        "Not/A)Brand",
+        "Not_A Brand",
+        "Not;A Brand",
+        "Not A(Brand",
+    ];
+    // GREASE versions are equally arbitrary; Chromium picks one per request.
+    const GREASE_VERSIONS: &[&str] = &["8", "99", "24", "0"];
+    let pick = |n: usize| -> usize { (random_fraction() * n as f64) as usize };
+    let grease = GREASE[pick(GREASE.len())];
+    let grease_v = GREASE_VERSIONS[pick(GREASE_VERSIONS.len())];
+    let mut brands = [
+        format!("\"{grease}\";v=\"{grease_v}\""),
+        format!("\"Chromium\";v=\"{major}\""),
+        format!("\"Google Chrome\";v=\"{major}\""),
+    ];
+    // Chromium permutes the three entries rather than fixing their order.
+    for i in (1..brands.len()).rev() {
+        let j = pick(i + 1);
+        brands.swap(i, j);
+    }
+    brands.join(", ")
 }
 
 /// `x-client-locale`, overridable with `DS_CLIENT_LOCALE`.
@@ -1223,6 +1253,30 @@ fn browser_headers() -> header::HeaderMap {
         h.insert(name("priority"), header::HeaderValue::from_static("u=0"));
     }
     h
+}
+
+/// Overlay a freshly built set of browser headers onto a request.
+///
+/// Chromium does not send a fixed `Sec-CH-UA` string: the GREASE brand, its
+/// version and the order of the three brands are shuffled per request. A
+/// client that sends the exact same value on every call is therefore slightly
+/// off-pattern, so the hints are rebuilt (and re-randomised, see
+/// [`sec_ch_ua_value`]) for each request rather than frozen as client
+/// defaults. Nothing credential-bearing lives in this set, so overlaying it
+/// cannot disturb `Authorization` or `Cookie`.
+fn apply_browser_headers(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    if !browser_headers_enabled() {
+        return req;
+    }
+    req.headers({
+        let mut fresh = header::HeaderMap::new();
+        for (k, v) in browser_headers() {
+            if let Some(k) = k {
+                fresh.insert(k, v);
+            }
+        }
+        fresh
+    })
 }
 
 /// Parse a boolean environment flag (`1`/`true`/`yes`/`on`).
@@ -2246,6 +2300,25 @@ mod tests {
         let hints = p.sec_ch_ua.unwrap();
         assert!(hints.contains("\"Google Chrome\";v=\"131\""), "{hints}");
         assert_eq!(p.platform, "\"Windows\"");
+    }
+
+    #[test]
+    fn sec_ch_ua_mirrors_chromiums_shuffle() {
+        let major = chrome_major();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..40 {
+            let v = sec_ch_ua_value(&major);
+            // Exactly three brands, each quoted with a version.
+            assert_eq!(v.matches(";v=\"").count(), 3, "{v}");
+            assert!(
+                v.contains(&format!("\"Google Chrome\";v=\"{major}\"")),
+                "{v}"
+            );
+            assert!(v.contains(&format!("\"Chromium\";v=\"{major}\"")), "{v}");
+            seen.insert(v);
+        }
+        // The GREASE brand / order is re-drawn per request, as Chromium does.
+        assert!(seen.len() > 1, "Sec-CH-UA must not be a fixed string");
     }
 
     #[test]

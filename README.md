@@ -261,7 +261,9 @@ contradicts anything else:
   current (a browser stuck on a year-old version is a mild tell) and can be
   moved forward with `DS_CHROME_MAJOR`.
 - `sec-ch-ua` / `sec-ch-ua-platform` / `sec-ch-ua-mobile` carry the same Chrome
-  major version and the same OS as the UA. A Firefox UA (`DS_USER_AGENT`) drops
+  major version and the same OS as the UA, and — like Chromium — the
+  `Sec-CH-UA` GREASE brand and the order of the three brands are re-shuffled
+  per request instead of being one fixed string. A Firefox UA (`DS_USER_AGENT`) drops
   the `Sec-CH-UA*` hints entirely, since Firefox sends none.
 - `Accept-Encoding: gzip, deflate, br, zstd` matches the encodings the client
   can actually decode, so compressed responses look (and are handled) like the
@@ -277,7 +279,9 @@ contradicts anything else:
 - `x-device-id` is a stable UUIDv4 derived from the host and kept the same
   across runs, the way a browser keeps one per profile.
 - `Referer` is the conversation URL (`/a/chat/s/<id>`) once a session exists,
-  not the site root on every call.
+  not the site root on every call — and it is set on *every* API call
+  (`chat_session/create`, `history_messages`, `update_title`, `delete`, the
+  PoW challenge, ...), not only on completions.
 - The completion body matches the HAR: `action: null`, no `stream` key.
 - Connections negotiate HTTP/2 over ALPN and fall back to HTTP/1.1, with keep-alive pooling, like a browser tab. `DS_FORCE_HTTP1=1` forces HTTP/1.1.
 
