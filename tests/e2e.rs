@@ -580,6 +580,20 @@ fn requests_carry_the_web_apps_browser_headers() {
     assert!(ua.contains("Chrome/"), "{ua}");
     assert!(!ua.to_ascii_lowercase().contains("reqwest"), "{ua}");
 
+    // No header may appear twice on the wire: a repeated `Accept-Encoding` or
+    // `Sec-CH-UA` is a client bug a server can see in one request.
+    for name in [
+        "accept-encoding",
+        "sec-ch-ua",
+        "origin",
+        "referer",
+        "x-device-id",
+        "x-client-version",
+    ] {
+        let n = req.headers.iter().filter(|(k, _)| k == name).count();
+        assert_eq!(n, 1, "{name} appears {n} times: {:?}", req.headers);
+    }
+
     // The same dressing is on *every* call the browser would make, not just
     // completions: session creation, the PoW challenge, history, ...
     for path in [
