@@ -261,15 +261,17 @@ contradicts anything else:
   current (a browser stuck on a year-old version is a mild tell) and can be
   moved forward with `DS_CHROME_MAJOR`.
 - `sec-ch-ua` / `sec-ch-ua-platform` / `sec-ch-ua-mobile` carry the same Chrome
-  major version and the same OS as the UA, and — like Chromium — the
-  `Sec-CH-UA` GREASE brand and the order of the three brands are re-shuffled
-  per request instead of being one fixed string. A Firefox UA (`DS_USER_AGENT`) drops
+  major version and the same OS as the UA (`sec-ch-ua-mobile` is `?1` only for
+  a mobile UA), and — like Chromium — the `Sec-CH-UA` GREASE brand and the
+  order of the three brands are re-shuffled per request instead of being one
+  fixed string. A Firefox UA (`DS_USER_AGENT`) drops
   the `Sec-CH-UA*` hints entirely, since Firefox sends none.
 - `Accept-Encoding: gzip, deflate, br, zstd` matches the encodings the client
   can actually decode, so compressed responses look (and are handled) like the
   browser's.
-- `Origin`, `Accept-Language`, `Sec-Fetch-Site/Mode/Dest`, `DNT`, `Sec-GPC`,
-  `TE: trailers`, `Priority: u=0`, and the app's own `x-client-version`
+- `Origin`, `Accept-Language`, `Sec-Fetch-Site/Mode/Dest`, `Sec-GPC`,
+  `TE: trailers`, `Priority: u=0` (`DNT: 1` only for a Firefox UA — Chrome
+  never sends it), and the app's own `x-client-version`
   (`2.7.1`), `x-client-bundle-id`, `x-client-locale`, `x-client-timezone-offset`,
   `x-device-id` and `x-device-model` headers are set exactly as the web app
   sends them in the captured HAR.

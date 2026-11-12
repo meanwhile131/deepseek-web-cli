@@ -562,6 +562,10 @@ fn requests_carry_the_web_apps_browser_headers() {
     ] {
         assert!(req.header(name).is_some(), "missing header: {name}");
     }
+    // Chrome never sends `DNT`; attaching it to a Chrome UA is a
+    // one-header contradiction.
+    assert_eq!(req.header("dnt"), None, "Chrome profile must not send DNT");
+    assert_eq!(req.header("sec-ch-ua-mobile"), Some("?0"));
     // Origin/Referer must point at the server actually being called, not a
     // hard-coded origin.
     assert_eq!(req.header("origin"), Some(mock.base.as_str()));

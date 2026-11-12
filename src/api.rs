@@ -937,6 +937,11 @@ impl BrowserProfile {
     fn is_firefox(&self) -> bool {
         self.sec_ch_ua.is_none()
     }
+
+    /// Whether the profile's UA describes a mobile browser.
+    fn is_mobile(&self) -> bool {
+        self.user_agent.contains("Mobile") || self.user_agent.contains("Android")
+    }
 }
 
 /// Derive the profile from `DS_USER_AGENT`, or default to Chrome on the host
@@ -1211,10 +1216,15 @@ fn request_referer(session_id: Option<&str>) -> Option<HeaderValue> {
 /// derived from the captured HAR.
 /// `DS_BROWSER_HEADERS=0` turns this off if a deployment ever objects to it.
 fn browser_headers() -> header::HeaderMap {
+    browser_headers_for(&browser_profile())
+}
+
+/// The pure part of [`browser_headers`]: build the set for a given profile, so
+/// each engine's variant can be tested without touching the environment.
+fn browser_headers_for(profile: &BrowserProfile) -> header::HeaderMap {
     fn name(s: &'static str) -> header::HeaderName {
         header::HeaderName::from_static(s)
     }
-    let profile = browser_profile();
     let locale = client_locale();
     let mut h = header::HeaderMap::new();
     h.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
@@ -1240,9 +1250,12 @@ fn browser_headers() -> header::HeaderMap {
         header::REFERER,
         HeaderValue::from_str(&referer_for(None)).expect("ASCII URL"),
     );
-    // Firefox sends `DNT`; both engines send `Sec-GPC` and `TE: trailers`
-    // on cross-document fetches.
-    h.insert(name("dnt"), header::HeaderValue::from_static("1"));
+    // `DNT` is a Firefox/opt-in header - Chrome never sends it, so attaching
+    // it to a Chrome profile is a one-header contradiction. `Sec-GPC` and
+    // `TE: trailers` are sent by both engines on cross-document fetches.
+    if profile.is_firefox() {
+        h.insert(name("dnt"), header::HeaderValue::from_static("1"));
+    }
     h.insert(name("sec-gpc"), header::HeaderValue::from_static("1"));
     h.insert(name("te"), header::HeaderValue::from_static("trailers"));
     for (k, v) in [
@@ -1292,15 +1305,17 @@ fn browser_headers() -> header::HeaderMap {
     // Client hints are a Chromium-only feature; sending them from a Firefox
     // profile is a contradiction a detector can spot in one request.
     if !profile.is_firefox() {
-        if let Some(ua_hint) = profile.sec_ch_ua {
+        if let Some(ua_hint) = profile.sec_ch_ua.clone() {
             h.insert(
                 name("sec-ch-ua"),
                 HeaderValue::from_str(&ua_hint).expect("ASCII client hint"),
             );
         }
+        // `?1` only when the UA actually is a mobile one; a desktop UA with
+        // `?0` is the normal case, but a phone UA paired with `?0` is not.
         h.insert(
             name("sec-ch-ua-mobile"),
-            header::HeaderValue::from_static("?0"),
+            header::HeaderValue::from_static(if profile.is_mobile() { "?1" } else { "?0" }),
         );
         h.insert(
             name("sec-ch-ua-platform"),
@@ -2267,10 +2282,11 @@ mod tests {
         assert_eq!(h["x-client-version"], client_version());
         assert_eq!(h["x-client-bundle-id"], "com.deepseek.chat");
         assert_eq!(h["x-client-platform"], "web");
-        assert_eq!(h["x-client-locale"], "en_US");
+        assert_eq!(h["x-client-locale"], client_locale());
         assert_eq!(h["accept"], "*/*");
         assert_eq!(h["accept-encoding"], "gzip, deflate, br, zstd");
-        assert_eq!(h["dnt"], "1");
+        // Chrome does not send DNT; only the Firefox profile does.
+        assert!(!h.contains_key("dnt"), "Chrome must not send DNT");
         assert_eq!(h["sec-gpc"], "1");
         assert_eq!(h["te"], "trailers");
         assert_eq!(h["priority"], "u=0");
@@ -2430,6 +2446,44 @@ mod tests {
         assert_eq!(client_version(), CLIENT_VERSION);
         let h = browser_headers();
         assert_eq!(h["x-client-version"], CLIENT_VERSION);
+    }
+
+    /// The header set for a Firefox UA, without touching process globals.
+    fn firefox_headers() -> header::HeaderMap {
+        let p = profile_for(Some(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:141.0) Gecko/20100101 Firefox/141.0".into(),
+        ));
+        browser_headers_for(&p)
+    }
+
+    #[test]
+    fn firefox_profile_keeps_dnt_and_drops_chrome_only_headers() {
+        let h = firefox_headers();
+        assert_eq!(h["dnt"], "1");
+        assert_eq!(h["sec-gpc"], "1");
+        // Client hints and `Priority` are Chromium-only.
+        assert!(!h.contains_key("sec-ch-ua"));
+        assert!(!h.contains_key("sec-ch-ua-platform"));
+        assert!(!h.contains_key("priority"));
+        // The UA itself is set on the client builder from the same profile.
+        assert!(profile_for(Some(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:141.0) Gecko/20100101 Firefox/141.0".into()
+        ))
+        .user_agent
+        .contains("Firefox/"));
+    }
+
+    #[test]
+    fn sec_ch_ua_mobile_follows_the_user_agent() {
+        let desktop = profile_for(None);
+        assert!(!desktop.is_mobile());
+        let mobile = profile_for(Some(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) \
+             Chrome/155.0.0.0 Mobile Safari/537.36"
+                .into(),
+        ));
+        assert!(mobile.is_mobile());
+        assert_eq!(mobile.platform, "\"Android\"");
     }
 
     #[test]
