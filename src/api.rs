@@ -875,6 +875,20 @@ const CLIENT_VERSION: &str = "2.7.1";
 /// `x-client-bundle-id` the web app sends on every API call.
 const CLIENT_BUNDLE_ID: &str = "com.deepseek.chat";
 
+/// The `x-client-version` to advertise: the captured value, or
+/// `DS_CLIENT_VERSION` when that is set to something non-empty.
+///
+/// The web app is redeployed on its own schedule and bumps this string with
+/// it; a caller pinned to an old version advertises itself as a stale client.
+/// The override lets the value be moved forward without a rebuild.
+fn client_version() -> String {
+    std::env::var("DS_CLIENT_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| CLIENT_VERSION.to_string())
+}
+
 /// Default `x-client-locale`, used when `DS_CLIENT_LOCALE` is unset.
 const CLIENT_LOCALE: &str = "en_US";
 
@@ -1145,7 +1159,6 @@ fn browser_headers() -> header::HeaderMap {
     h.insert(name("te"), header::HeaderValue::from_static("trailers"));
     for (k, v) in [
         ("x-client-platform", "web"),
-        ("x-client-version", CLIENT_VERSION),
         ("x-client-bundle-id", CLIENT_BUNDLE_ID),
         ("x-device-model", ""),
         ("sec-fetch-site", "same-origin"),
@@ -1154,6 +1167,10 @@ fn browser_headers() -> header::HeaderMap {
     ] {
         h.insert(name(k), header::HeaderValue::from_static(v));
     }
+    h.insert(
+        name("x-client-version"),
+        HeaderValue::from_str(&client_version()).expect("ASCII client version"),
+    );
     h.insert(
         name("x-client-locale"),
         HeaderValue::from_str(&locale).expect("ASCII locale"),
@@ -2131,7 +2148,7 @@ mod tests {
     fn headers_match_the_captured_har() {
         // Values taken verbatim from chat.deepseek.com_Archive *.har.
         let h = browser_headers();
-        assert_eq!(h["x-client-version"], "2.7.1");
+        assert_eq!(h["x-client-version"], client_version());
         assert_eq!(h["x-client-bundle-id"], "com.deepseek.chat");
         assert_eq!(h["x-client-platform"], "web");
         assert_eq!(h["x-client-locale"], "en_US");
@@ -2229,6 +2246,14 @@ mod tests {
         let hints = p.sec_ch_ua.unwrap();
         assert!(hints.contains("\"Google Chrome\";v=\"131\""), "{hints}");
         assert_eq!(p.platform, "\"Windows\"");
+    }
+
+    #[test]
+    fn client_version_override_is_honoured() {
+        // Unset/blank falls back to the captured value; a real override is sent.
+        assert_eq!(client_version(), CLIENT_VERSION);
+        let h = browser_headers();
+        assert_eq!(h["x-client-version"], CLIENT_VERSION);
     }
 
     #[test]

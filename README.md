@@ -231,6 +231,7 @@ a space to keep it out of the history.
 | `DS_BROWSER_HEADERS` | `1` | send the web app's browser headers (`0`/`false`/`no`/`off` disables) |
 | `DS_USER_AGENT` | Chrome on the host OS | override the `User-Agent`; the client hints are re-derived to match it |
 | `DS_CHROME_MAJOR` | built-in recent stable | Chrome major used in the default `User-Agent` and `sec-ch-ua` (a non-numeric value is ignored) |
+| `DS_CLIENT_VERSION` | captured web-client value | `x-client-version`; bump it when the web app ships a new one |
 | `DS_CLIENT_LOCALE` | `en_US` | `x-client-locale`; `Accept-Language` is derived from it |
 | `DS_TIMEZONE_OFFSET` | local offset | `x-client-timezone-offset` in seconds east of UTC |
 | `DS_DEVICE_ID` | derived, stable | `x-device-id`; must stay the same across runs |
