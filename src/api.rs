@@ -844,7 +844,28 @@ async fn sleep_or_cancel(dur: Duration, cancel: &mut Option<watch::Receiver<u64>
 /// `sec-ch-ua*` client hints are both derived from it, so they cannot drift
 /// apart: a Chrome UA announcing a different major than `sec-ch-ua` is itself
 /// an automated-client signal.
-const CHROME_MAJOR: &str = "138";
+///
+/// Bump this as Chrome moves on: a browser frozen at a year-old major is a
+/// mild but real tell, since Chrome updates itself in the background and no
+/// real install stays behind for long. `DS_CHROME_MAJOR` overrides it for
+/// anyone who wants to track the very latest stable.
+const CHROME_MAJOR: &str = "155";
+
+/// The Chrome major to announce: `DS_CHROME_MAJOR` when it is a plain number,
+/// otherwise [`CHROME_MAJOR`].
+fn chrome_major() -> String {
+    chrome_major_for(std::env::var("DS_CHROME_MAJOR").ok().as_deref())
+}
+
+/// The pure part of [`chrome_major`], so the validation can be tested without
+/// touching process-global state.
+fn chrome_major_for(override_major: Option<&str>) -> String {
+    override_major
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or(CHROME_MAJOR)
+        .to_string()
+}
 
 /// `x-client-version` the web app advertises. Taken verbatim from the captured
 /// HAR; a made-up value (the old `1.0.0-always`) is a one-header giveaway that
@@ -923,8 +944,9 @@ fn profile_for(override_ua: Option<String>) -> BrowserProfile {
     let ua = match override_ua {
         Some(ua) => ua,
         None => format!(
-            "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR}.0.0.0 Safari/537.36",
-            host_ua_platform()
+            "Mozilla/5.0 ({}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{}.0.0.0 Safari/537.36",
+            host_ua_platform(),
+            chrome_major()
         ),
     };
     let platform = hint_platform_from_ua(&ua);
@@ -942,8 +964,8 @@ fn profile_for(override_ua: Option<String>) -> BrowserProfile {
         .nth(1)
         .and_then(|rest| rest.split(['.', ' ']).next())
         .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_digit()))
-        .unwrap_or(CHROME_MAJOR)
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(chrome_major);
     BrowserProfile {
         user_agent: ua,
         // Ordered exactly as Chromium emits it: GREASE brand first, then
@@ -2059,15 +2081,40 @@ mod tests {
 
     #[test]
     fn default_profile_is_chrome_on_the_host_os() {
+        let major = chrome_major();
         let p = profile_for(None);
-        assert!(p.user_agent.contains("Chrome/138."), "{}", p.user_agent);
+        assert!(
+            p.user_agent.contains(&format!("Chrome/{major}.")),
+            "{}",
+            p.user_agent
+        );
         let hints = p.sec_ch_ua.expect("Chrome sends client hints");
-        assert!(hints.contains("\"Google Chrome\";v=\"138\""), "{hints}");
-        assert!(hints.contains("\"Chromium\";v=\"138\""), "{hints}");
+        assert!(
+            hints.contains(&format!("\"Google Chrome\";v=\"{major}\"")),
+            "{hints}"
+        );
+        assert!(
+            hints.contains(&format!("\"Chromium\";v=\"{major}\"")),
+            "{hints}"
+        );
         if cfg!(target_os = "linux") {
             assert!(p.user_agent.contains("X11; Linux x86_64"));
             assert_eq!(p.platform, "\"Linux\"");
         }
+    }
+
+    #[test]
+    fn chrome_major_override_is_validated() {
+        assert_eq!(chrome_major_for(Some("160")), "160");
+        assert_eq!(chrome_major_for(Some(" 160 ")), "160");
+        // A bogus value must fall back, not end up inside the UA string.
+        assert_eq!(chrome_major_for(Some("latest")), CHROME_MAJOR);
+        assert_eq!(chrome_major_for(Some("")), CHROME_MAJOR);
+        assert_eq!(chrome_major_for(Some("15.5")), CHROME_MAJOR);
+        assert_eq!(chrome_major_for(None), CHROME_MAJOR);
+        // The UA and the hints must agree whatever the override says.
+        let p = profile_for(Some("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/160.0.0.0 Safari/537.36".into()));
+        assert!(p.sec_ch_ua.unwrap().contains("v=\"160\""));
     }
 
     #[test]

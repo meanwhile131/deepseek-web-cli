@@ -230,6 +230,7 @@ a space to keep it out of the history.
 | `DS_FORCE_HTTP1` | `0` | pin the HTTP client to HTTP/1.1 (escape hatch for proxies that break h2 negotiation) |
 | `DS_BROWSER_HEADERS` | `1` | send the web app's browser headers (`0`/`false`/`no`/`off` disables) |
 | `DS_USER_AGENT` | Chrome on the host OS | override the `User-Agent`; the client hints are re-derived to match it |
+| `DS_CHROME_MAJOR` | built-in recent stable | Chrome major used in the default `User-Agent` and `sec-ch-ua` (a non-numeric value is ignored) |
 | `DS_CLIENT_LOCALE` | `en_US` | `x-client-locale`; `Accept-Language` is derived from it |
 | `DS_TIMEZONE_OFFSET` | local offset | `x-client-timezone-offset` in seconds east of UTC |
 | `DS_DEVICE_ID` | derived, stable | `x-device-id`; must stay the same across runs |
@@ -255,7 +256,9 @@ browser. The headers are built from one coherent profile, so nothing
 contradicts anything else:
 
 - `User-Agent` defaults to Chrome on the platform the binary is running on
-  (Linux, macOS or Windows), not a hard-coded string.
+  (Linux, macOS or Windows), not a hard-coded string. The Chrome major is kept
+  current (a browser stuck on a year-old version is a mild tell) and can be
+  moved forward with `DS_CHROME_MAJOR`.
 - `sec-ch-ua` / `sec-ch-ua-platform` / `sec-ch-ua-mobile` carry the same Chrome
   major version and the same OS as the UA. A Firefox UA (`DS_USER_AGENT`) drops
   the `Sec-CH-UA*` hints entirely, since Firefox sends none.
