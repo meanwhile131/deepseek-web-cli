@@ -1027,7 +1027,56 @@ fn client_locale() -> String {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| CLIENT_LOCALE.to_string())
+        .unwrap_or_else(|| host_locale().unwrap_or_else(|| CLIENT_LOCALE.to_string()))
+}
+
+/// The locale this machine's own environment asks for, in the `ll_RR` form
+/// the web app uses, or `None` when the environment names none.
+///
+/// A browser inherits the OS locale, so a CLI that always claims `en_US` while
+/// running on a Russian or German desktop disagrees with every other signal on
+/// the box. Reads `LC_ALL`, then `LC_MESSAGES`, then `LANG` (the usual POSIX
+/// precedence), and ignores the `C`/`POSIX` pseudo-locales, which mean "no
+/// preference" rather than English.
+fn host_locale() -> Option<String> {
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let Some(raw) = std::env::var_os(var) else {
+            continue;
+        };
+        if let Some(loc) = normalize_locale(&raw.to_string_lossy()) {
+            return Some(loc);
+        }
+    }
+    None
+}
+
+/// Turn an OS locale tag into `ll_RR`, or `None` if it names no language.
+fn normalize_locale(tag: &str) -> Option<String> {
+    // Accept a full POSIX tag (`en_US.UTF-8`, `sr_RS@latin`) as well as a bare
+    // `ll_RR` one; the caller does not have to pre-strip anything.
+    let tag = tag
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() || tag.eq_ignore_ascii_case("c") || tag.eq_ignore_ascii_case("posix") {
+        return None;
+    }
+    let mut parts = tag.split(['_', '-']);
+    let lang = parts
+        .next()
+        .filter(|l| (2..=3).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphabetic()))?;
+    let region = parts
+        .next()
+        .filter(|r| r.len() == 2 && r.chars().all(|c| c.is_ascii_alphabetic()));
+    Some(match region {
+        Some(r) => format!("{}_{}", lang.to_ascii_lowercase(), r.to_ascii_uppercase()),
+        None => lang.to_ascii_lowercase(),
+    })
 }
 
 /// The `Accept-Language` a browser with that locale would send.
@@ -1042,9 +1091,18 @@ fn accept_language_for(locale: &str) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("en");
     if lang.eq_ignore_ascii_case("en") {
-        "en-US,en;q=0.9".to_string()
+        return "en-US,en;q=0.9".to_string();
+    }
+    // What Chrome sends for a non-English UI language: the regional tag first,
+    // then the bare language, then English as the fallback - e.g. for `de_DE`
+    // that is `de-DE,de;q=0.9,en;q=0.8`, not `de,de-DE;q=0.9`.
+    let regional = format!("{lang}-{}", region_of(locale));
+    // `locale` may spell the separator either way (`ru_RU` / `ru-RU`).
+    if regional.eq_ignore_ascii_case(&locale.replace('_', "-")) {
+        format!("{regional},{lang};q=0.9,en;q=0.8")
     } else {
-        format!("{lang},{lang}-{};q=0.9,en;q=0.8", region_of(locale))
+        // A language-only locale (`de`): Chrome offers `de,en;q=0.9`.
+        format!("{lang},en;q=0.9")
     }
 }
 
@@ -1055,7 +1113,7 @@ fn region_of(locale: &str) -> String {
         .nth(1)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| "US".to_string())
+        .unwrap_or_else(|| locale.to_ascii_uppercase())
 }
 
 /// Local timezone offset in seconds east of UTC, as the browser reports it.
@@ -2250,9 +2308,50 @@ mod tests {
     #[test]
     fn accept_language_follows_the_client_locale() {
         assert_eq!(accept_language_for("en_US"), "en-US,en;q=0.9");
-        assert_eq!(accept_language_for("ru_RU"), "ru,ru-RU;q=0.9,en;q=0.8");
+        assert_eq!(accept_language_for("en_GB"), "en-US,en;q=0.9");
+        // Chrome puts the regional tag first for a non-English UI language.
+        assert_eq!(accept_language_for("ru_RU"), "ru-RU,ru;q=0.9,en;q=0.8");
+        assert_eq!(accept_language_for("de_DE"), "de-DE,de;q=0.9,en;q=0.8");
+        // A language-only locale falls back to the bare language.
+        assert_eq!(accept_language_for("de"), "de,en;q=0.9");
         // The default locale and the default Accept-Language agree.
         assert_eq!(accept_language_for(CLIENT_LOCALE), "en-US,en;q=0.9");
+    }
+
+    #[test]
+    fn host_locale_is_normalized_or_ignored() {
+        assert_eq!(normalize_locale("en_US.UTF-8"), Some("en_US".into()));
+        assert_eq!(normalize_locale("ru_RU"), Some("ru_RU".into()));
+        assert_eq!(normalize_locale("de-de"), Some("de_DE".into()));
+        assert_eq!(normalize_locale("de"), Some("de".into()));
+        assert_eq!(normalize_locale("sr_RS@latin"), Some("sr_RS".into()));
+        // The POSIX pseudo-locales mean "no preference", not English.
+        assert_eq!(normalize_locale("C"), None);
+        assert_eq!(normalize_locale("C.UTF-8"), None);
+        assert_eq!(normalize_locale("POSIX"), None);
+        assert_eq!(normalize_locale(""), None);
+        // Garbage never reaches a header value.
+        assert_eq!(normalize_locale("!!"), None);
+    }
+
+    #[test]
+    fn client_locale_is_never_blank_and_matches_accept_language() {
+        let locale = client_locale();
+        assert!(!locale.trim().is_empty());
+        let al = accept_language_for(&locale);
+        let lang = locale
+            .split(['_', '-'])
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            al.to_ascii_lowercase().starts_with(&lang),
+            "Accept-Language {al} should start with the locale's language {lang}"
+        );
+        // The two headers the server can cross-check agree.
+        let h = browser_headers();
+        assert_eq!(h["x-client-locale"], locale.as_str());
+        assert_eq!(h["accept-language"], al.as_str());
     }
 
     #[test]

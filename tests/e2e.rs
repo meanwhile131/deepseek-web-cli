@@ -598,6 +598,25 @@ fn requests_carry_the_web_apps_browser_headers() {
 }
 
 #[test]
+fn locale_headers_agree_and_honour_the_environment() {
+    let mock = mock_api(|_req, _n| sse_reply("ok"));
+    let sb = Sandbox::new("locale");
+    let out = run(
+        &sb,
+        &[],
+        &[("DS_API_BASE", &mock.base), ("DS_CLIENT_LOCALE", "de_DE")],
+        "hi\nexit\n",
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let req = &mock.requests_to("/api/v0/chat/completion")[0];
+    assert_eq!(req.header("x-client-locale"), Some("de_DE"));
+    assert_eq!(
+        req.header("accept-language"),
+        Some("de-DE,de;q=0.9,en;q=0.8")
+    );
+}
+
+#[test]
 fn shell_command_runs_and_its_output_is_sent_back_to_the_model() {
     let mock = mock_api(|req, n| {
         if n == 0 {

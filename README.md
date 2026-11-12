@@ -232,7 +232,7 @@ a space to keep it out of the history.
 | `DS_USER_AGENT` | Chrome on the host OS | override the `User-Agent`; the client hints are re-derived to match it |
 | `DS_CHROME_MAJOR` | built-in recent stable | Chrome major used in the default `User-Agent` and `sec-ch-ua` (a non-numeric value is ignored) |
 | `DS_CLIENT_VERSION` | captured web-client value | `x-client-version`; bump it when the web app ships a new one |
-| `DS_CLIENT_LOCALE` | `en_US` | `x-client-locale`; `Accept-Language` is derived from it |
+| `DS_CLIENT_LOCALE` | host locale, else `en_US` | `x-client-locale`; `Accept-Language` is derived from it. Defaults to the machine's own `LC_ALL`/`LC_MESSAGES`/`LANG` when set, so the request does not claim English on a non-English desktop |
 | `DS_TIMEZONE_OFFSET` | local offset | `x-client-timezone-offset` in seconds east of UTC |
 | `DS_DEVICE_ID` | derived, stable | `x-device-id`; must stay the same across runs |
 | `DS_HIF_LEIM` / `DS_HIF_DLIQ` | unset | optional captured `x-hif-*` anti-bot tokens forwarded with completions |
@@ -274,8 +274,10 @@ contradicts anything else:
   `x-device-id` and `x-device-model` headers are set exactly as the web app
   sends them in the captured HAR.
 - `x-client-locale` and `Accept-Language` are derived from each other, and
-  `x-client-timezone-offset` is the machine's real offset, so the locale and
-  timezone in the request are not a UTC/English default that stands out.
+  both default to the machine's own locale (`LC_ALL`/`LC_MESSAGES`/`LANG`,
+  `C`/`POSIX` treated as unset) rather than a fixed `en_US`;
+  `x-client-timezone-offset` is the machine's real offset. The locale and
+  timezone in the request therefore do not stand out as a UTC/English default.
 - `x-device-id` is a stable UUIDv4 derived from the host and kept the same
   across runs, the way a browser keeps one per profile.
 - `Referer` is the conversation URL (`/a/chat/s/<id>`) once a session exists,
