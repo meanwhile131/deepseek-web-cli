@@ -917,6 +917,23 @@ fn parse_goal_command(arg: &str) -> GoalCommand {
     }
 }
 
+/// Byte offset in `chunk` from which reasoning text has not yet been shown.
+///
+/// `chat/continue` re-emits the interrupted assistant message from the top,
+/// so a resumed stream replays the reasoning an earlier attempt already
+/// printed.  `prior` is the number of reasoning bytes shown by those earlier
+/// attempts and `seen` the number already processed in this stream; everything
+/// before `prior` is a duplicate.  The returned offset is snapped forward to a
+/// UTF-8 boundary so slicing can never panic, even if the server's replay
+/// diverges from what was actually printed.
+fn fresh_tail(prior: usize, seen: usize, chunk: &str) -> usize {
+    let mut start = prior.saturating_sub(seen).min(chunk.len());
+    while start < chunk.len() && !chunk.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
 /// Streaming renderer: dims the reasoning region delimited by the think
 /// markers, survives markers split across chunks, and records visible
 /// (non-thinking) text and reasoning text separately.  Command extraction
@@ -924,19 +941,42 @@ fn parse_goal_command(arg: &str) -> GoalCommand {
 /// sometimes emits its tool call inside the reasoning region.
 struct Renderer {
     in_think: bool,
+    /// The `[thinking]` header is printed lazily, just before the first byte
+    /// of reasoning that is actually shown.  A resume that only replays text
+    /// printed by an earlier attempt therefore does not open an empty section.
+    think_header_pending: bool,
     buf: String,
     /// Renders the visible (non-reasoning) text as Markdown. Reasoning stays
     /// plain so its dimmed styling is not rewritten by the Markdown pass.
     md: markdown::MarkdownStream,
+    /// When `Some(n)`, the first `n` bytes of reasoning in this stream were
+    /// already rendered by an earlier resume attempt and must not be printed
+    /// again.  `chat/continue` re-emits the interrupted assistant message from
+    /// the top, so without this the whole thinking block is reprinted.
+    reasoning_filter: Option<usize>,
+    /// How many bytes of reasoning text this attempt has processed so far.
+    /// Only counts while in the thinking region.
+    reasoning_seen: usize,
 }
 
 impl Renderer {
     fn new() -> Self {
         Self {
             in_think: false,
+            think_header_pending: false,
             buf: String::new(),
             md: markdown::MarkdownStream::new(),
+            reasoning_filter: None,
+            reasoning_seen: 0,
         }
+    }
+
+    /// A renderer for a resumed stream that re-emits `prior` bytes of
+    /// reasoning already shown by the attempt it is continuing.
+    fn new_filtered(prior: usize) -> Self {
+        let mut r = Self::new();
+        r.reasoning_filter = Some(prior);
+        r
     }
 
     /// Feed a stream chunk; visible text is appended to `visible`,
@@ -950,10 +990,17 @@ impl Renderer {
     fn finish(&mut self, visible: &mut String, reasoning: &mut String) {
         self.drain(true, visible, reasoning);
         self.md.finish();
-        if self.in_think {
+        self.close_think();
+    }
+
+    /// Leave the thinking region: restore terminal attributes, but only if a
+    /// `[thinking]` header (and therefore dim styling) was actually printed.
+    fn close_think(&mut self) {
+        if self.in_think && !self.think_header_pending {
             out(&format!("{}\n", color::reset()));
-            self.in_think = false;
         }
+        self.in_think = false;
+        self.think_header_pending = false;
     }
 
     fn drain(&mut self, at_end: bool, visible: &mut String, reasoning: &mut String) {
@@ -973,13 +1020,12 @@ impl Renderer {
             if self.buf.starts_with(THINK_OPEN) {
                 self.buf.drain(..THINK_OPEN.len());
                 self.in_think = true;
-                out(&format!("{}[thinking] ", color::dim()));
+                self.think_header_pending = true;
                 continue;
             }
             if self.buf.starts_with(THINK_CLOSE) {
                 self.buf.drain(..THINK_CLOSE.len());
-                self.in_think = false;
-                out(&format!("{}\n", color::reset()));
+                self.close_think();
                 continue;
             }
             let partial = THINK_OPEN.starts_with(self.buf.as_str())
@@ -999,8 +1045,21 @@ impl Renderer {
             return;
         }
         if self.in_think {
-            out(s);
-            reasoning.push_str(s);
+            let start = match self.reasoning_filter {
+                Some(prior) => fresh_tail(prior, self.reasoning_seen, s),
+                None => 0,
+            };
+            self.reasoning_seen += s.len();
+            if start >= s.len() {
+                return;
+            }
+            let fresh = &s[start..];
+            if self.think_header_pending {
+                out(&format!("{}[thinking] ", color::dim()));
+                self.think_header_pending = false;
+            }
+            out(fresh);
+            reasoning.push_str(fresh);
         } else {
             self.md.push(s);
             visible.push_str(s);
@@ -1015,10 +1074,7 @@ impl Drop for Renderer {
     /// of the session.
     fn drop(&mut self) {
         self.md.finish();
-        if self.in_think {
-            out(&format!("{}\n", color::reset()));
-            self.in_think = false;
-        }
+        self.close_think();
     }
 }
 
@@ -1058,7 +1114,7 @@ async fn stream_reply(
     let mut visible = String::new();
     let mut reasoning = String::new();
     loop {
-        let (v, r, err) = stream_once(client, source, thinking, search).await;
+        let (v, r, err) = stream_once(client, source, thinking, search, &reasoning).await;
         visible.push_str(&v);
         reasoning.push_str(&r);
         let Some(err) = err else {
@@ -1087,6 +1143,10 @@ async fn stream_once(
     source: ReplySource<'_>,
     thinking: bool,
     search: bool,
+    // Reasoning already printed by earlier, cut-short attempts of this same
+    // reply. `chat/continue` replays it from the start, so it is filtered out
+    // to avoid reprinting the whole thinking block on every resume.
+    prior_reasoning: &str,
 ) -> (String, String, Option<anyhow::Error>) {
     let mut s = match match source {
         ReplySource::Message(message) => client.send_message(message, thinking, search).await,
@@ -1097,7 +1157,11 @@ async fn stream_once(
     };
     let mut visible = String::new();
     let mut reasoning = String::new();
-    let mut renderer = Renderer::new();
+    let mut renderer = if prior_reasoning.is_empty() {
+        Renderer::new()
+    } else {
+        Renderer::new_filtered(prior_reasoning.len())
+    };
     let mut stream_err: Option<anyhow::Error> = None;
     while let Some(c) = s.next().await {
         match c {
@@ -2135,9 +2199,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        goal_budget_exhausted, goal_completed, goal_continue_prompt, goal_start_prompt, parse_args,
-        parse_goal_command, parse_secrets, usage, with_goal, GoalCommand, ParsedArgs, SessionCache,
-        DEFAULT_MAX_GOAL_TURNS,
+        fresh_tail, goal_budget_exhausted, goal_completed, goal_continue_prompt, goal_start_prompt,
+        parse_args, parse_goal_command, parse_secrets, usage, with_goal, GoalCommand, ParsedArgs,
+        SessionCache, DEFAULT_MAX_GOAL_TURNS,
     };
     use crate::sessions;
 
@@ -2240,6 +2304,50 @@ mod tests {
     fn detects_completion_marker() {
         assert!(goal_completed("all done [GOAL COMPLETE]"));
         assert!(!goal_completed("still working"));
+    }
+
+    #[test]
+    fn resumed_reasoning_replay_is_suppressed() {
+        // The first attempt printed "I will fix" and was cut short.
+        // `chat/continue` replays it verbatim before continuing, so the whole
+        // replayed chunk must be dropped instead of reprinting the thinking.
+        let prior = "I will fix".len();
+        assert_eq!(fresh_tail(prior, 0, "I will fix"), prior);
+        // The next, genuinely new chunk has nothing to skip: `seen` already
+        // counted the replay.
+        assert_eq!(fresh_tail(prior, prior, " the bug"), 0);
+    }
+
+    #[test]
+    fn resumed_replay_split_across_chunks_is_suppressed() {
+        // A replay that arrives in several chunks, each partly new.
+        let prior = "abcdef".len();
+        // First chunk: entirely replayed.
+        assert_eq!(fresh_tail(prior, 0, "abc"), 3);
+        // Second chunk starts at byte 3 of the replay, so "def" is skipped
+        // and only "ghi" is fresh.
+        assert_eq!(fresh_tail(prior, 3, "defghi"), 3);
+        // Past the replay, everything passes.
+        assert_eq!(fresh_tail(prior, 9, "jkl"), 0);
+    }
+
+    #[test]
+    fn fresh_tail_never_splits_a_character() {
+        // A misbehaving replay that diverges must not slice mid-codepoint:
+        // the offset is snapped forward to a char boundary.
+        let chunk = "aé"; // 'a' is 1 byte, 'é' is 2 bytes
+        let start = fresh_tail(2, 0, chunk);
+        assert!(chunk.is_char_boundary(start), "start {start} splits a char");
+        assert_eq!(start, 3, "must skip past the split codepoint");
+    }
+
+    #[test]
+    fn fresh_tail_clamps_to_chunk_length() {
+        // More was printed before than this chunk carries: nothing to show.
+        assert_eq!(fresh_tail(100, 0, "short"), 5);
+        assert_eq!(fresh_tail(100, 50, "short"), 5);
+        // A zero prior means nothing is filtered (fresh `chat/completion`).
+        assert_eq!(fresh_tail(0, 0, "hello"), 0);
     }
 
     fn entry(id: &str, updated_at: f64) -> sessions::SessionEntry {
