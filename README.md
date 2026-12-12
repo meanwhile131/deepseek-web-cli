@@ -275,6 +275,9 @@ contradicts anything else:
   (`2.7.1`), `x-client-bundle-id`, `x-client-locale`, `x-client-timezone-offset`,
   `x-device-id` and `x-device-model` headers are set exactly as the web app
   sends them in the captured HAR.
+- `Accept-Language` keeps the real regional tag for English too (`en_GB` gives
+  `en-GB,en;q=0.9`, not a blanket `en-US`), so it cannot contradict
+  `x-client-locale`.
 - `x-client-locale` and `Accept-Language` are derived from each other, and
   both default to the machine's own locale (`LC_ALL`/`LC_MESSAGES`/`LANG`,
   `C`/`POSIX` treated as unset) rather than a fixed `en_US`;
@@ -287,7 +290,7 @@ contradicts anything else:
   (`chat_session/create`, `history_messages`, `update_title`, `delete`, the
   PoW challenge, ...), not only on completions.
 - The completion body matches the HAR: `action: null`, no `stream` key.
-- Connections negotiate HTTP/2 over ALPN and fall back to HTTP/1.1, with keep-alive pooling, like a browser tab. `DS_FORCE_HTTP1=1` forces HTTP/1.1.
+- Connections negotiate HTTP/2 over ALPN and fall back to HTTP/1.1, with keep-alive pooling, like a browser tab: idle sockets are held for five minutes (a browser tab keeps them for minutes, not seconds), up to six per host are pooled, and TCP keepalive probes start after 45s so a pooled socket is not silently reaped and re-handshaked. `DS_FORCE_HTTP1=1` forces HTTP/1.1.
 
 Requests are also paced (`DS_MIN_GAP_MS`) and retries jittered, so the traffic
 shape - not just the headers - looks like a person typing, not a scraper. The

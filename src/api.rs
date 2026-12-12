@@ -1094,15 +1094,25 @@ fn accept_language_for(locale: &str) -> String {
         .split(['_', '-'])
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("en");
-    if lang.eq_ignore_ascii_case("en") {
-        return "en-US,en;q=0.9".to_string();
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    // `locale` may spell the separator either way (`ru_RU` / `ru-RU`).
+    let regional = format!("{lang}-{}", region_of(locale));
+    let has_region = locale.contains(['_', '-']);
+    if lang == "en" {
+        // Chrome offers the regional tag first, then the bare language.
+        // Claiming `en-US` for an `en_GB` profile (or for a language-only
+        // `en` preference) is a locale/client-header mismatch a detector can
+        // cross-check, so the real tag is kept.
+        return if has_region {
+            format!("{regional},en;q=0.9")
+        } else {
+            "en-US,en;q=0.9".to_string()
+        };
     }
     // What Chrome sends for a non-English UI language: the regional tag first,
     // then the bare language, then English as the fallback - e.g. for `de_DE`
     // that is `de-DE,de;q=0.9,en;q=0.8`, not `de,de-DE;q=0.9`.
-    let regional = format!("{lang}-{}", region_of(locale));
-    // `locale` may spell the separator either way (`ru_RU` / `ru-RU`).
     if regional.eq_ignore_ascii_case(&locale.replace('_', "-")) {
         format!("{regional},{lang};q=0.9,en;q=0.8")
     } else {
@@ -1400,8 +1410,20 @@ fn build_http(headers: header::HeaderMap, timeout: Option<Duration>) -> Result<C
         .timeout(timeout)
         .user_agent(user_agent())
         // Keep connections alive the way a browser tab does; closing after
-        // each call is itself a scraper trait.
-        .pool_idle_timeout(Duration::from_secs(90));
+        // each call is itself a scraper trait. A tab also holds an idle
+        // socket open for minutes, so 90s (reqwest's default-ish) is shorter
+        // than a real page and forces more fresh TCP+TLS handshakes than a
+        // browser would ever make. Five minutes is closer to Chrome's socket
+        // pool behaviour and keeps the connection history flat.
+        .pool_idle_timeout(Duration::from_secs(300))
+        .pool_max_idle_per_host(6)
+        // Chrome enables TCP keepalive on its sockets and starts probing
+        // after ~45s idle (the kernel default is two hours, i.e. never within
+        // a session). A socket that never probes looks like a program that
+        // opens a connection and forgets it, and keepalive also stops
+        // middleboxes silently reaping an idle pooled connection, which would
+        // force a fresh handshake the browser would not have needed.
+        .tcp_keepalive(Duration::from_secs(45));
     // Protocol selection mirrors a browser: negotiate HTTP/2 over ALPN and
     // fall back to HTTP/1.1 when the server (or a middlebox in front of it)
     // only offers 1.1.  Do NOT use `http2_prior_knowledge()`: that sends the
@@ -2324,7 +2346,8 @@ mod tests {
     #[test]
     fn accept_language_follows_the_client_locale() {
         assert_eq!(accept_language_for("en_US"), "en-US,en;q=0.9");
-        assert_eq!(accept_language_for("en_GB"), "en-US,en;q=0.9");
+        assert_eq!(accept_language_for("en_GB"), "en-GB,en;q=0.9");
+        assert_eq!(accept_language_for("en"), "en-US,en;q=0.9");
         // Chrome puts the regional tag first for a non-English UI language.
         assert_eq!(accept_language_for("ru_RU"), "ru-RU,ru;q=0.9,en;q=0.8");
         assert_eq!(accept_language_for("de_DE"), "de-DE,de;q=0.9,en;q=0.8");
